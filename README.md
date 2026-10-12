@@ -245,6 +245,39 @@ ai-code-review/
 ## Notes
 
 - Gemini free tier: 20 requests/day on `gemini-2.5-flash-lite`
-- Binary files and files without diffs are skipped automatically
+- Binary files and files wit```mermaid
+flowchart TD
+    A([Browser\nlocalhost:3000]) -->|POST /review + x-api-key| B[FastAPI Gateway\nlocalhost:8000]
+    B -->|publish pr_url| C[(Kafka\npr-events topic)]
+    B -->|returns pr_id instantly| A
+    A -->|WebSocket ws/pr_id| B
+
+    C -->|consume message| D[Kafka Consumer\nkafka_consumer.py]
+    D -->|process_pr.delay| E[Celery Worker\ntasks.py]
+
+    E -->|GET /pulls/pr/files| F([GitHub API])
+    F -->|file diffs| E
+
+    E -->|review file diff| G([Gemini AI\ngemini-2.5-flash-lite])
+    G -->|JSON review| E
+
+    E -->|save_review| H[(PostgreSQL\nreviews table)]
+    E -->|publish review:pr_id| I[(Redis\npub/sub + broker)]
+
+    I -->|subscribed channel| B
+    B -->|WebSocket push| A
+
+    style A fill:#1e3a5f,color:#fff
+    style B fill:#534ab7,color:#fff
+    style C fill:#ba7517,color:#fff
+    style D fill:#5f5e5a,color:#fff
+    style E fill:#0f6e56,color:#fff
+    style F fill:#185fa5,color:#fff
+    style G fill:#993c1d,color:#fff
+    style H fill:#185fa5,color:#fff
+    style I fill:#3b6d11,color:#fff
+```
+
+Copy this into any Mermaid renderer — [mermaid.live](https://mermaid.live), Notion, GitHub markdown, or your README — and it renders as a full flowchart.hout diffs are skipped automatically
 - The pipeline retries automatically on 503 errors from Gemini
 - Reviews persist in PostgreSQL across restarts
