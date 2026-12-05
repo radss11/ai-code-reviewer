@@ -14,3 +14,14 @@ frontend/dist/
 # Docker
 *.log
 EOF
+venv/
+.venv/
+node_modules/
+__pycache__/
+.pytest_cache/
+
+venv/
+.venv/
+node_modules/
+__pycache__/
+.pytest_cache/
