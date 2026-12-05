@@ -154,18 +154,27 @@ def _rows_to_dicts(rows):
 
 
 def get_all_reviews():
+    """Latest run per PR only (not every historical run)."""
     with db() as cur:
         cur.execute("""
-            SELECT pr_url, pr_id, filename, summary, verdict, issues, created_at
-            FROM reviews ORDER BY created_at DESC""")
+            SELECT r.pr_url, r.pr_id, r.filename, r.summary, r.verdict, r.issues, r.created_at
+            FROM reviews r
+            WHERE r.job_id IS NOT DISTINCT FROM (
+                SELECT MAX(job_id) FROM reviews WHERE pr_id = r.pr_id)
+            ORDER BY r.created_at DESC, r.id DESC""")
         return _rows_to_dicts(cur.fetchall())
 
 
 def get_reviews_by_pr(pr_id: str):
+    """Reviews from the most recent run of this PR."""
     with db() as cur:
         cur.execute("""
             SELECT pr_url, pr_id, filename, summary, verdict, issues, created_at
-            FROM reviews WHERE pr_id=%s ORDER BY created_at DESC""", (pr_id,))
+            FROM reviews
+            WHERE pr_id = %s
+              AND job_id IS NOT DISTINCT FROM (
+                  SELECT MAX(job_id) FROM reviews WHERE pr_id = %s)
+            ORDER BY id""", (pr_id, pr_id))
         return _rows_to_dicts(cur.fetchall())
 
 
