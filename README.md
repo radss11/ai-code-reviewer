@@ -1,250 +1,86 @@
-# AI Code Review Pipeline
+# CodePulse: AI Code Review
 
-A production-grade real-time AI code review system. Paste a GitHub PR URL and watch AI-generated review comments stream live to your browser — file by file, as they're generated.
+Paste a GitHub pull request URL and get an AI code review that streams into the browser file by file.
 
----
+Backend: FastAPI + PostgreSQL. Frontend: React (Vite) served by nginx. LLM: Google Gemini (free tier).
 
-## Demo
-
-1. Paste a GitHub PR URL
-2. Click **Review**
-3. Watch comments stream in live for each file
-4. View past reviews via the `/history` endpoint
-
----
-
-## Architecture
+## How it works
 
 ```
-GitHub PR URL
-     │
-     ▼
- FastAPI (POST /review)
-     │
-     ▼
- Kafka (pr-events topic)
-     │
-     ▼
- Kafka Consumer → Celery Task
-                      │
-                      ▼
-               GitHub API (fetch diff)
-                      │
-                      ▼
-               Gemini AI (review each file)
-                      │
-                      ▼
-               PostgreSQL (persist results)
-                      │
-                      ▼
-               Redis pub/sub
-                      │
-                      ▼
-         FastAPI WebSocket → Browser
+Browser ──POST /review──▶ FastAPI ──▶ jobs table (Postgres)
+   ▲                                      │  claimed with SELECT ... FOR UPDATE SKIP LOCKED
+   │                                      ▼
+   └──── WebSocket /ws/{pr_id} ◀── reviews table ◀── worker (asyncio task in the API process)
+          (polls Postgres, replays          │
+           saved results on reconnect)      ├─ fetch PR files (GitHub API)
+                                            ├─ filter lockfiles, minified, vendored, binary files
+                                            ├─ cache lookup (sha256 of model + prompt version + diff)
+                                            ├─ batch remaining files into one Gemini request
+                                            └─ stream the response, save each file's review as it completes
 ```
 
----
+- **Queue:** a Postgres `jobs` table. One active job per PR; workers claim jobs with `FOR UPDATE SKIP LOCKED`.
+- **Streaming:** the worker saves each file's review as soon as its JSON object completes. The WebSocket reads from Postgres, so a page refresh replays everything.
+- **Quota handling:** the free Gemini tier has a small daily request limit. The app batches files into one request, caches results by diff hash, counts requests per day (Pacific time, matching Gemini's reset), and parks jobs as `waiting_quota` until the reset instead of failing.
+- **Mock mode:** `MOCK_LLM=true` runs the whole pipeline with zero Gemini requests, for development and tests.
 
-## Tech Stack
+See [DECISIONS.md](DECISIONS.md) for why this design replaced the original Kafka/Celery/Redis version.
 
-| Technology | Role |
-|---|---|
-| **FastAPI** | Backend gateway + WebSocket server |
-| **Kafka** | Message broker — decouples ingestion from processing |
-| **Celery** | Async task workers — parallel file analysis |
-| **Redis** | Celery broker + WebSocket pub/sub channel |
-| **PostgreSQL** | Persistent storage for review history |
-| **Gemini AI** | AI review engine |
-| **React + Vite** | Frontend dashboard |
-| **Docker Compose** | Runs the entire stack with one command |
+## Run it
 
----
+Requirements: Docker Desktop, a GitHub token, a Gemini API key.
 
-## Prerequisites
+1. Create `.env` in the project root:
+   ```
+   API_KEY=choose-a-random-secret
+   GEMINI_API_KEY=your-gemini-key
+   GITHUB_TOKEN=your-github-fine-grained-token
+   DATABASE_URL=postgresql://postgres:postgres@postgres:5432/code_review
+   GEMINI_MODEL=gemini-2.5-flash-lite
+   GEMINI_DAILY_LIMIT=15
+   MOCK_LLM=false
+   ```
+   The GitHub token needs read access to pull requests (public repos work with a read-only token).
+2. Start everything:
+   ```
+   docker compose up --build
+   ```
+3. Open http://localhost:3000, enter the API key if asked, paste a PR URL such as `https://github.com/owner/repo/pull/123`, and click Review.
 
-- Docker Desktop
-- Git Bash (Windows) or Terminal (Mac/Linux)
-- GitHub personal access token
-- Google Gemini API key (free tier)
-
----
-
-## Setup
-
-### 1. Clone the repo
-
-```bash
-git clone https://github.com/radss11/ai-code-reviewer.git
-cd ai-code-reviewer
-```
-
-### 2. Create `.env` file
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` and add your keys:
-
-```
-GITHUB_TOKEN=your_github_token_here
-GEMINI_API_KEY=your_gemini_key_here
-REDIS_URL=redis://redis:6379/0
-KAFKA_BROKER=kafka:9092
-DATABASE_URL=postgresql://postgres:postgres@postgres:5432/code_review
-API_KEY=your_api_key_here
-```
-
-**Get your keys:**
-- GitHub token: [github.com/settings/tokens](https://github.com/settings/tokens) — select `public_repo` scope
-- Gemini API key: [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey)
-- API key: any random string you choose
-
-### 3. Create the Kafka topic
-
-```bash
-docker compose up -d zookeeper kafka redis postgres
-# Wait 30 seconds for Kafka to be healthy, then:
-docker compose exec kafka kafka-topics --bootstrap-server localhost:9092 --create --topic pr-events --partitions 1 --replication-factor 1
-```
-
-### 4. Start the full stack
-
-```bash
-docker compose up --build -d
-```
-
-### 5. Start the Kafka consumer
-
-```bash
-docker compose exec kafka-consumer python kafka_consumer.py
-```
-
-### 6. Open the dashboard
-
-```
-http://localhost:3000
-```
-
-Paste any public GitHub PR URL and click **Review**.
-
----
-
-## Services
-
-| Service | URL |
-|---|---|
-| Frontend | http://localhost:3000 |
-| Backend API | http://localhost:8000 |
-| API Docs | http://localhost:8000/docs |
-
----
+Set `MOCK_LLM=true` to try the UI without spending Gemini requests.
 
 ## API
 
-All endpoints except `/` require the `x-api-key` header.
+All endpoints except `/` need the header `x-api-key`.
 
-### POST /review
-```bash
-curl -X POST http://localhost:8000/review \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: your_api_key" \
-  -d '{"pr_url": "https://github.com/owner/repo/pull/123"}'
-```
-Response:
-```json
-{
-  "status": "Review started",
-  "pr_url": "https://github.com/owner/repo/pull/123",
-  "pr_id": "18b7ee84"
-}
-```
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/review` | Body `{"pr_url": "..."}`. Queues a review and returns `pr_id` and `job_id`. |
+| GET | `/history` | All stored file reviews. |
+| GET | `/history/{pr_id}` | Stored reviews for one PR. |
+| WS | `/ws/{pr_id}` | Streams reviews for the latest job, then `{"done": true}`. May send `{"status": "waiting_quota", "resume_at": ...}`. |
 
-### GET /history
-```bash
-curl http://localhost:8000/history \
-  -H "x-api-key: your_api_key"
-```
-Returns all past reviews from PostgreSQL.
-
-### GET /history/{pr_id}
-```bash
-curl http://localhost:8000/history/18b7ee84 \
-  -H "x-api-key: your_api_key"
-```
-Returns reviews for a specific PR.
-
-### WebSocket /ws/{pr_id}
-Streams JSON messages as each file is reviewed:
-```json
-{
-  "filename": "src/main.py",
-  "summary": "Adds input validation to the review endpoint",
-  "issues": [
-    {
-      "severity": "high",
-      "line": "if not pr_url:",
-      "comment": "Missing error message in response"
-    }
-  ],
-  "verdict": "needs_changes"
-}
-```
-
----
-
-## Running Tests
-
-```bash
-cd backend
-python -m venv venv
-source venv/Scripts/activate  # Windows
-pip install pytest pytest-asyncio httpx python-dotenv google-genai
-pytest tests/ -v
-```
-
-Expected output: **9 passed**
-
----
-
-## Project Structure
+## Tests
 
 ```
-ai-code-review/
-├── backend/
-│   ├── main.py              # FastAPI app + WebSocket + auth
-│   ├── kafka_producer.py    # Publishes PR events to Kafka
-│   ├── kafka_consumer.py    # Consumes events, dispatches Celery tasks
-│   ├── celery_app.py        # Celery configuration
-│   ├── tasks.py             # Core pipeline: GitHub → AI → DB → Redis
-│   ├── github_client.py     # GitHub API — fetch PR diffs
-│   ├── ai_client.py         # Gemini AI integration with retry logic
-│   ├── database.py          # PostgreSQL — save and retrieve reviews
-│   ├── tests/
-│   │   ├── test_github_client.py
-│   │   └── test_ai_client.py
-│   └── requirements.txt
-├── frontend/
-│   └── src/
-│       ├── App.jsx
-│       ├── components/
-│       │   ├── PRInput.jsx
-│       │   └── ReviewFeed.jsx
-│       └── hooks/
-│           └── useWebSocket.js
-├── docker/
-│   ├── Dockerfile.backend
-│   └── Dockerfile.frontend
-├── docker-compose.yml
-├── .env.example
-└── README.md
+docker compose exec backend pip install -r requirements-dev.txt
+docker compose exec backend python -m pytest -q
 ```
 
----
+The current tests cover file filtering, batching, the streaming JSON parser, result normalization and the GitHub client. They use no network and no Gemini requests.
 
-## Notes
+## Known limitations
 
-- Gemini free tier: 20 requests/day on `gemini-2.5-flash-lite`
-- Binary files and files without diffs are skipped automatically
-- The pipeline retries automatically on 503 errors from Gemini
-- Reviews persist in PostgreSQL across restarts
+- Findings carry a code snippet, not a line number, so reviews cannot yet be posted as inline GitHub comments.
+- Reviews run only from the web UI; there is no webhook or GitHub App integration.
+- The free Gemini tier allows only a few PR reviews per day.
+- Review quality is judged by hand; there is no automated evaluation set yet.
+- `/history` returns every stored run, including repeated reviews of the same PR.
+- Streamed model output is not schema-enforced, so an occasional file falls back to a "could not parse" result.
+
+## Roadmap
+
+1. Integer line numbers validated against the diff, then posting a review back to the PR.
+2. An evaluation set of PRs with known bugs, to measure precision and recall per prompt version.
+3. Markdown export of a review.
+4. Static-analysis pre-pass (linters, secret scanning) fed into the prompt.
