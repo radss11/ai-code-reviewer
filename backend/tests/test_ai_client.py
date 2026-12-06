@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 
 import ai_client
 from ai_client import (
-    _drain, cache_key, fallback, make_batches, next_reset,
+    _drain, attach_code, cache_key, fallback, make_batches, next_reset,
     normalize, prepare_files, should_review, stream_batch,
 )
 
@@ -38,6 +38,12 @@ def test_prepare_files_drops_unreviewable_files():
     files = [{"filename": "a.py", "patch": "p"},
              {"filename": "poetry.lock", "patch": "p"}]
     assert [f["filename"] for f in prepare_files(files)] == ["a.py"]
+
+
+def test_prepare_files_adds_numbered_diff_and_line_map():
+    out = prepare_files([{"filename": "a.py", "patch": "@@ -1 +1,2 @@\n a\n+b"}])
+    assert out[0]["lines"] == {1: "a", 2: "b"}
+    assert "    2 +b" in out[0]["numbered"]
 
 
 # ---------- cache key ----------
@@ -82,7 +88,6 @@ def test_drain_keeps_incomplete_object_for_next_chunk():
     items, rest = _drain(text, {"a.py", "b.py"})
     assert [n for n, _ in items] == ["a.py"]
     assert rest.startswith('{"filename": "b.py"')
-    # the next chunk completes the second object
     items2, rest2 = _drain(rest + 'ary": "s", "issues": [], "verdict": "approved"}',
                            {"a.py", "b.py"})
     assert [n for n, _ in items2] == ["b.py"]
@@ -111,10 +116,29 @@ def test_normalize_fixes_invalid_verdict_and_issues():
                    "verdict": "needs_changes"}
 
 
-def test_normalize_keeps_valid_data():
-    issues = [{"severity": "high", "line": "x", "comment": "c"}]
-    out = normalize({"summary": "s", "issues": issues, "verdict": "critical"}, "a.py")
-    assert out["issues"] == issues and out["verdict"] == "critical"
+def test_normalize_cleans_issues():
+    raw = {"summary": "s", "verdict": "critical", "issues": [
+        {"severity": "high", "line": "12", "comment": " c "},
+        {"severity": "bogus", "line": None, "comment": "d"},
+        {"comment": ""},
+        "junk",
+    ]}
+    out = normalize(raw, "a.py")
+    assert out["issues"] == [
+        {"severity": "high", "line": 12, "comment": "c"},
+        {"severity": "low", "line": None, "comment": "d"},
+    ]
+    assert out["verdict"] == "critical"
+
+
+def test_attach_code_validates_lines_and_fills_code():
+    review = {"issues": [
+        {"severity": "low", "line": 2, "comment": "c"},
+        {"severity": "low", "line": 99, "comment": "d"},
+        {"severity": "low", "line": None, "comment": "e"},
+    ]}
+    out = attach_code(review, {2: "new"})
+    assert [(i["line"], i["code"]) for i in out["issues"]] == [(2, "new"), (None, ""), (None, "")]
 
 
 def test_fallback_shape():
@@ -132,12 +156,15 @@ def test_next_reset_is_next_midnight_pacific():
 
 
 # ---------- mock mode (no network, no quota) ----------
-def test_stream_batch_mock_mode_yields_one_review_per_file(monkeypatch):
-    monkeypatch.setattr(ai_client, "MOCK_LLM", True)
-
+def _no_sleep(monkeypatch):
     async def no_sleep(_):
         return None
     monkeypatch.setattr(ai_client.asyncio, "sleep", no_sleep)
+
+
+def test_stream_batch_mock_mode_yields_one_review_per_file(monkeypatch):
+    monkeypatch.setattr(ai_client, "MOCK_LLM", True)
+    _no_sleep(monkeypatch)
 
     batch = [{"filename": "a.py", "patch": "p"}, {"filename": "b.py", "patch": "p"}]
 
@@ -147,3 +174,17 @@ def test_stream_batch_mock_mode_yields_one_review_per_file(monkeypatch):
     results = asyncio.run(collect())
     assert [n for n, _ in results] == ["a.py", "b.py"]
     assert all(r["verdict"] == "approved" for _, r in results)
+
+
+def test_stream_batch_mock_mode_attaches_real_code_for_line(monkeypatch):
+    monkeypatch.setattr(ai_client, "MOCK_LLM", True)
+    _no_sleep(monkeypatch)
+
+    batch = prepare_files([{"filename": "a.py", "patch": "@@ -1 +1,2 @@\n a\n+b"}])
+
+    async def collect():
+        return [item async for item in stream_batch(batch)]
+
+    (_, review), = asyncio.run(collect())
+    issue = review["issues"][0]
+    assert issue["line"] == 1 and issue["code"] == "a"

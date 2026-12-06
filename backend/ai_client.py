@@ -10,13 +10,14 @@ from google import genai
 from google.genai import types
 
 import database as db
+from diffmap import parse_patch
 
 load_dotenv()
 
 MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
 DAILY_LIMIT = int(os.getenv("GEMINI_DAILY_LIMIT", "15"))
 MOCK_LLM = os.getenv("MOCK_LLM", "false").lower() == "true"
-PROMPT_VERSION = "v3"          # bump when the prompt changes (invalidates the cache)
+PROMPT_VERSION = "v4"          # bump when the prompt changes (invalidates the cache)
 
 MAX_PATCH_CHARS = 30_000
 MAX_BATCH_CHARS = 80_000
@@ -72,7 +73,9 @@ def prepare_files(files: list) -> list:
         patch = f["patch"]
         if len(patch) > MAX_PATCH_CHARS:
             patch = patch[:MAX_PATCH_CHARS] + "\n... [diff truncated]"
-        out.append({"filename": f["filename"], "patch": patch})
+        numbered, lines = parse_patch(patch)
+        out.append({"filename": f["filename"], "patch": patch,
+                    "numbered": numbered, "lines": lines})
     return out
 
 
@@ -98,16 +101,22 @@ def make_batches(files: list) -> list:
 # ---------- prompt ----------
 INSTRUCTIONS = """You are a senior software engineer doing a code review.
 Review each file diff below. Report only real bugs, security problems and significant
-design issues. Do not report style nitpicks."""
+design issues. Do not report style nitpicks.
+
+In each diff, every added or unchanged line starts with its line number in the new file.
+Removed lines (starting with "-") have no number. Report each issue's "line" as the integer
+line number shown for the offending line. Use null only if the issue cannot be tied to a
+numbered line."""
 
 OUTPUT_FORMAT = """Output one JSON object per file, one after another, in the same order as the files above.
 Do not wrap them in an array, do not use markdown fences, and write no other text.
 Each object must have exactly this structure:
-{"filename": "<exact filename from the FILE header>", "summary": "one line summary of what changed", "issues": [{"severity": "high|medium|low", "line": "affected code snippet", "comment": "what the issue is and how to fix it"}], "verdict": "approved|needs_changes|critical"}"""
+{"filename": "<exact filename from the FILE header>", "summary": "one line summary of what changed", "issues": [{"severity": "high|medium|low", "line": 12, "comment": "what the issue is and how to fix it"}], "verdict": "approved|needs_changes|critical"}"""
 
 
 def build_prompt(batch: list) -> str:
-    parts = "\n\n".join(f"### FILE: {f['filename']}\n{f['patch']}" for f in batch)
+    parts = "\n\n".join(f"### FILE: {f['filename']}\n{f.get('numbered', f['patch'])}"
+                        for f in batch)
     return f"{INSTRUCTIONS}\n\n{parts}\n\n{OUTPUT_FORMAT}"
 
 
@@ -117,16 +126,41 @@ def fallback(filename: str) -> dict:
             "issues": [], "verdict": "needs_changes"}
 
 
+def clean_issue(i):
+    if not isinstance(i, dict):
+        return None
+    sev = i.get("severity")
+    sev = sev if sev in ("high", "medium", "low") else "low"
+    line = i.get("line")
+    if isinstance(line, str) and line.strip().isdigit():
+        line = int(line.strip())
+    if isinstance(line, bool) or not isinstance(line, int):
+        line = None
+    comment = str(i.get("comment", "")).strip()
+    return {"severity": sev, "line": line, "comment": comment} if comment else None
+
+
 def normalize(item: dict, filename: str) -> dict:
-    issues = item.get("issues")
+    raw_issues = item.get("issues")
+    issues = [c for c in map(clean_issue, raw_issues) if c] \
+        if isinstance(raw_issues, list) else []
     verdict = item.get("verdict")
     return {
         "filename": filename,
         "summary": str(item.get("summary", "")),
-        "issues": issues if isinstance(issues, list) else [],
+        "issues": issues,
         "verdict": verdict if verdict in ("approved", "needs_changes", "critical")
         else "needs_changes",
     }
+
+
+def attach_code(review: dict, lines: dict) -> dict:
+    """Validate each line number against the diff and fill in the real code text."""
+    for i in review["issues"]:
+        if i["line"] not in lines:
+            i["line"] = None
+        i["code"] = lines[i["line"]] if i["line"] is not None else ""
+    return review
 
 
 def _drain(buf: str, names: set):
@@ -156,12 +190,19 @@ def _drain(buf: str, names: set):
 async def stream_batch(batch: list):
     """Async generator: yields (filename, review) as each file's review completes."""
     names = {f["filename"] for f in batch}
+    by_name = {f["filename"]: f for f in batch}
 
     if MOCK_LLM:
         for f in batch:
             await asyncio.sleep(1.5)       # makes streaming visible in mock mode
-            yield f["filename"], {"filename": f["filename"], "summary": "[mock] review",
-                                  "issues": [], "verdict": "approved"}
+            lines = f.get("lines", {})
+            issues = []
+            if lines:
+                issues = [{"severity": "low", "line": min(lines),
+                           "comment": "[mock] sample finding"}]
+            review = {"filename": f["filename"], "summary": "[mock] review",
+                      "issues": issues, "verdict": "approved"}
+            yield f["filename"], attach_code(review, lines)
         return
 
     prompt = build_prompt(batch)
@@ -180,9 +221,9 @@ async def stream_batch(batch: list):
             async for chunk in stream:
                 buf += chunk.text or ""
                 items, buf = _drain(buf, names)
-                for item in items:
+                for name, review in items:
                     yielded = True
-                    yield item
+                    yield name, attach_code(review, by_name[name].get("lines", {}))
             return
         except Exception as e:
             if yielded:
