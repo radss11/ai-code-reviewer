@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import os
 from contextlib import asynccontextmanager
+from fastapi.responses import PlainTextResponse
+from report import build_markdown
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
@@ -81,6 +83,19 @@ def history_by_pr(pr_id: str, x_api_key: str = Header(...)):
         return db.get_reviews_by_pr(pr_id)
     except Exception as e:
         return {"error": str(e)}
+
+@app.get("/export/{pr_id}")
+def export_report(pr_id: str, x_api_key: str = Header(...)):
+    verify_api_key(x_api_key)
+    reviews = db.get_reviews_by_pr(pr_id)
+    if not reviews:
+        raise HTTPException(status_code=404, detail="No reviews for this PR")
+    md = build_markdown(reviews[0]["pr_url"], reviews)
+    return PlainTextResponse(
+        md,
+        media_type="text/markdown",
+        headers={"Content-Disposition": f'attachment; filename="review-{pr_id}.md"'},
+    )
 
 
 @app.websocket("/ws/{pr_id}")
